@@ -1,0 +1,845 @@
+#!/usr/bin/env zyq
+# deb-get - Zyq rewrite
+# Original: https://github.com/wimpysworld/deb-get (and fork https://github.com/Ruraam/deb-get)
+# License: MIT (same as original)
+#
+# Zyq port of the deb-get engine (CLI, repo/cache management, package
+# listing/search/show/install/remove/upgrade flows). Package definitions
+# from 01-main are bash files; this port sources them via bash for field
+# extraction and install-method execution (hybrid def model).
+
+VERSION = "0.4.7-zyq"
+
+HOME = env("HOME") ?? "/root"
+CACHE_DIR = "/var/cache/deb-get"
+ETC_DIR = "/etc/deb-get"
+REPO_DIR = env("DEBGET_REPO_DIR") ?? "/var/lib/deb-get"
+MAIN_REPO = "https://github.com/wimpysworld/deb-get"
+MAIN_REPO_NAME = "01-main"
+BUILTIN_REPO_NAME = "00-builtin"
+
+# --- colors ------------------------------------------------------------------
+BOLD    = "[1m"
+RED     = "[0;31m"
+GREEN   = "[0;32m"
+YELLOW  = "[1;33m"
+BLUE    = "[0;34m"
+CYAN    = "[0;36m"
+GRAY    = "[0;90m"
+MAGENTA = "[0;35m"
+NC      = "[0m"
+
+no_color() = {
+    nc = env("NO_COLOR") ?? ""
+    term = env("TERM") ?? ""
+    (nc != "") or (term == "dumb")
+}
+
+C_BOLD = if no_color() { "" } else { BOLD }
+C_RED = if no_color() { "" } else { RED }
+C_GREEN = if no_color() { "" } else { GREEN }
+C_YELLOW = if no_color() { "" } else { YELLOW }
+C_BLUE = if no_color() { "" } else { BLUE }
+C_CYAN = if no_color() { "" } else { CYAN }
+C_GRAY = if no_color() { "" } else { GRAY }
+C_MAGENTA = if no_color() { "" } else { MAGENTA }
+C_NC = if no_color() { "" } else { NC }
+
+# --- utils -------------------------------------------------------------------
+sh(argv) = run(argv)
+sh_ok(argv) = get(sh(argv), "code", 1) == 0
+sh_out(argv) = { r = sh(argv); trim(get(r, "out", "")) }
+file_exists(path) = sh_ok(["test", "-e", path])
+is_dir(path) = sh_ok(["test", "-d", path])
+is_file(path) = sh_ok(["test", "-f", path])
+mkdir_p(path) = { sh(["mkdir", "-p", path]); path }
+read_text(path) = read(path) ?? ""
+
+stderr_line(msg) = { _ignored = run(["bash", "-lc", "printf '%b\n' \"$1\" >&2", "_", msg]); msg }
+stdout_line(msg) = { > msg; msg }
+say(msg) = if JSON_MODE { stderr_line(msg) } else { stdout_line(msg) }
+
+info(msg) = if QUIET { msg } else { if JSON_MODE { stderr_line("{C_BLUE}[*]{C_NC} {C_CYAN}{msg}{C_NC}") } else { stdout_line("{C_BLUE}[*]{C_NC} {C_CYAN}{msg}{C_NC}") } }
+ok(msg) = if QUIET { msg } else { if JSON_MODE { stderr_line("{C_GREEN}[+]{C_NC} {msg}") } else { stdout_line("{C_GREEN}[+]{C_NC} {msg}") } }
+warn(msg) = if QUIET { msg } else { if JSON_MODE { stderr_line("{C_YELLOW}[!]{C_NC} {msg}") } else { stdout_line("{C_YELLOW}[!]{C_NC} {msg}") } }
+err(msg) = stderr_line("{C_RED}[-]{C_NC} {msg}")
+die(msg) = { err(msg); exit(1) }
+
+has(s, needle) = contains(s, needle)
+lower_s(s) = lower(s)
+trim_s(s) = trim(s)
+
+is_root() = sh_out(["id", "-ru"]) == "0"
+sudo_prefix() = if is_root() { [] } else { ["sudo"] }
+elevate() = sudo_prefix()
+
+# --- args --------------------------------------------------------------------
+ARGV = args()
+flag_present(name) = {
+    found = false
+    a: ARGV { if a == name { found = true } }
+    found
+}
+flag_value(name, fallback) = {
+    result = fallback
+    i = 0
+    while i < len(ARGV) {
+        if ARGV[i] == name and (i + 1) < len(ARGV) { result = ARGV[i + 1] }
+        i = i + 1
+    }
+    result
+}
+
+QUIET = flag_present("--quiet") or flag_present("-q")
+JSON_MODE = flag_present("--json")
+INCLUDE_UNSUPPORTED = flag_present("--include-unsupported")
+REPOS_ONLY = flag_present("--repos-only")
+DG_ONLY = flag_present("--dg-only")
+REMOVE_REPO = flag_present("--remove-repo")
+RAW_LIST = flag_present("--raw")
+INSTALLED_LIST = flag_present("--installed")
+NOT_INSTALLED_LIST = flag_present("--not-installed")
+OLD_APPS = flag_present("--old-apps")
+
+filtered_args() = {
+    out = []
+    i = 0
+    while i < len(ARGV) {
+        a = ARGV[i]
+        if (a == "--quiet" or a == "-q" or a == "--json" or a == "--include-unsupported" or a == "--repos-only" or a == "--dg-only" or a == "--remove-repo" or a == "--raw" or a == "--installed" or a == "--not-installed" or a == "--old-apps") {
+            i = i + 1
+        } else {
+            out = append(out, a)
+            i = i + 1
+        }
+    }
+    out
+}
+
+POSITIONAL = filtered_args()
+COMMAND = if len(POSITIONAL) > 0 { POSITIONAL[0] } else { "" }
+CMD_ARGS = if len(POSITIONAL) > 1 { drop(1, POSITIONAL) } else { [] }
+FIRST_ARG = if len(CMD_ARGS) > 0 { CMD_ARGS[0] } else { "" }
+
+# --- paths / repo management -------------------------------------------------
+APP_INDEX = "{REPO_DIR}/{MAIN_REPO_NAME}/packages"
+APP_INDEX_BUILTIN = "{REPO_DIR}/{BUILTIN_REPO_NAME}/packages"
+INSTALLED_FILE = "{ETC_DIR}/installed"
+
+ensure_dirs() = {
+    sh(concat(elevate(), ["mkdir", "-p", CACHE_DIR, ETC_DIR, REPO_DIR]))
+    sh(concat(elevate(), ["chmod", "755", CACHE_DIR, ETC_DIR, REPO_DIR]))
+    if not is_file(INSTALLED_FILE) { _ignored = sh(concat(elevate(), ["touch", INSTALLED_FILE])) }
+    true
+}
+
+read_installed_tracked() = {
+    if not is_file(INSTALLED_FILE) { return [] }
+    txt = read_text(INSTALLED_FILE)
+    if trim(txt) == "" { return [] }
+    split(txt, "\n")|?(trim(_) != "")
+}
+
+is_tracked(app) = {
+    rows = read_installed_tracked()
+    found = false
+    r: rows { if trim(r) == app { found = true } }
+    found
+}
+
+track_install(app) = {
+    ensure_dirs()
+    if is_tracked(app) { return true }
+    r = sh(["bash", "-lc", "printf '%s\n' \"$1\" >> \"$2\"", "_", app, INSTALLED_FILE])
+    get(r, "code", 1) == 0
+}
+
+untrack_app(app) = {
+    ensure_dirs()
+    if not is_file(INSTALLED_FILE) { return true }
+    r = sh(["bash", "-lc", "tmp=$(mktemp) && grep -vxF \"$1\" \"$2\" > \"$tmp\" 2>/dev/null || true; mv \"$tmp\" \"$2\"", "_", app, INSTALLED_FILE])
+    get(r, "code", 1) == 0
+}
+
+repo_exists() = is_dir("{REPO_DIR}/{MAIN_REPO_NAME}/.git") or is_dir(APP_INDEX)
+
+init_repo() = {
+    ensure_dirs()
+    if repo_exists() { return true }
+    info("Cloning deb-get package repository...")
+    r = sh(concat(elevate(), ["git", "clone", "--depth", "1", MAIN_REPO, "{REPO_DIR}/{MAIN_REPO_NAME}"]))
+    if get(r, "code", 1) != 0 {
+        err("Failed to clone deb-get repo: {trim(get(r, "err", ""))}")
+        return false
+    }
+    ok("Repository initialized")
+    true
+}
+
+update_repo() = {
+    ensure_dirs()
+    if not repo_exists() {
+        return init_repo()
+    }
+    info("Updating deb-get repository...")
+    r = sh(concat(elevate(), ["git", "-C", "{REPO_DIR}/{MAIN_REPO_NAME}", "pull", "--ff-only"]))
+    if get(r, "code", 1) != 0 {
+        warn("git pull failed, trying fetch/reset...")
+        _ignored = sh(concat(elevate(), ["git", "-C", "{REPO_DIR}/{MAIN_REPO_NAME}", "fetch", "--depth", "1", "origin"]))
+        r2 = sh(concat(elevate(), ["bash", "-lc", "cd '{REPO_DIR}/{MAIN_REPO_NAME}' && git reset --hard origin/$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)"]))
+        if get(r2, "code", 1) != 0 { err("Failed to update repo"); return false }
+    }
+    ok("Repository updated")
+    true
+}
+
+# --- package definitions -----------------------------------------------------
+package_file(app) = {
+    p1 = "{APP_INDEX}/{app}"
+    p2 = "{APP_INDEX_BUILTIN}/{app}"
+    if is_file(p1) { return p1 }
+    if is_file(p2) { return p2 }
+    ""
+}
+
+list_packages() = {
+    names = []
+    if is_dir(APP_INDEX) {
+        ns = list_dir(APP_INDEX) ?? []
+        n: ns { if n != "" and not starts_with(n, ".") { names = append(names, n) } }
+    }
+    # unique-ish (simple)
+    names
+}
+
+pkg_field(app, field) = {
+    # prefer pkg_meta; kept as simple fallback
+    ""
+}
+
+pkg_meta(app) = {
+    f = package_file(app)
+    if f == "" { return ({"app": app, "missing": true}) }
+    script = "set +e; DEFVER=''; PRETTY_NAME=''; WEBSITE=''; SUMMARY=''; METHOD=''; ARCHS_SUPPORTED=''; CODENAMES_SUPPORTED=''; PPA=''; URL=''; GITHUB_REPO=''; GITLAB_REPO=''; ASC_KEY_URL=''; APT_REPO_URL=''; . '{f}' >/dev/null 2>&1; printf '%s\n' \"$PRETTY_NAME\"; printf '%s\n' \"$WEBSITE\"; printf '%s\n' \"$SUMMARY\"; printf '%s\n' \"$METHOD\"; printf '%s\n' \"$URL\"; printf '%s\n' \"$GITHUB_REPO\"; printf '%s\n' \"$GITLAB_REPO\"; printf '%s\n' \"$PPA\"; printf '%s\n' \"$ARCHS_SUPPORTED\"; printf '%s\n' \"$CODENAMES_SUPPORTED\"; printf '%s\n' \"$APT_REPO_URL\"; printf '%s\n' \"$ASC_KEY_URL\""
+    r = sh(["bash", "-lc", script])
+    out = get(r, "out", "")
+    lines_ = split(out, "\n")
+    pretty = if len(lines_) > 0 { trim(lines_[0]) } else { "" }
+    website = if len(lines_) > 1 { trim(lines_[1]) } else { "" }
+    summary = if len(lines_) > 2 { trim(lines_[2]) } else { "" }
+    method = if len(lines_) > 3 { trim(lines_[3]) } else { "" }
+    url = if len(lines_) > 4 { trim(lines_[4]) } else { "" }
+    gh = if len(lines_) > 5 { trim(lines_[5]) } else { "" }
+    gl = if len(lines_) > 6 { trim(lines_[6]) } else { "" }
+    ppa = if len(lines_) > 7 { trim(lines_[7]) } else { "" }
+    archs = if len(lines_) > 8 { trim(lines_[8]) } else { "" }
+    codenames = if len(lines_) > 9 { trim(lines_[9]) } else { "" }
+    apt_repo = if len(lines_) > 10 { trim(lines_[10]) } else { "" }
+    asc_key = if len(lines_) > 11 { trim(lines_[11]) } else { "" }
+
+    if method == "" {
+        if ppa != "" { method = "ppa" }
+        else { if apt_repo != "" or asc_key != "" { method = "apt" }
+        else { if gh != "" { method = "github" }
+        else { if gl != "" { method = "gitlab" }
+        else { if url != "" { method = "direct" } else { method = "" } } } } }
+    }
+
+    defc = read_text(f)
+    if method == "" {
+        if contains(defc, "get_github_releases") { method = "github" }
+        if method == "" and contains(defc, "get_gitlab_releases") { method = "gitlab" }
+        if method == "" and contains(defc, "get_website") { method = "website" }
+    }
+
+    # extract github/gitlab repo from def content when not set as variable
+    if gh == "" and contains(defc, "get_github_releases") {
+        pos = find(defc, "get_github_releases")
+        if pos >= 0 {
+            rest = drop(pos + len("get_github_releases"), defc)
+            q1 = find(rest, "\"")
+            if q1 >= 0 {
+                rest2 = drop(q1 + 1, rest)
+                q2 = find(rest2, "\"")
+                if q2 >= 0 { gh = trim(take(q2, rest2)) }
+            }
+        }
+    }
+    if gl == "" and contains(defc, "get_gitlab_releases") {
+        pos = find(defc, "get_gitlab_releases")
+        if pos >= 0 {
+            rest = drop(pos + len("get_gitlab_releases"), defc)
+            q1 = find(rest, "\"")
+            if q1 >= 0 {
+                rest2 = drop(q1 + 1, rest)
+                q2 = find(rest2, "\"")
+                if q2 >= 0 { gl = trim(take(q2, rest2)) }
+            }
+        }
+    }
+
+    ({"app": app, "pretty_name": pretty, "website": website, "summary": summary, "method": method, "url": url, "github": gh, "gitlab": gl, "ppa": ppa, "archs": archs, "codenames": codenames, "file": f, "missing": false})
+}
+
+# --- support / filtering -----------------------------------------------------
+host_arch() = {
+    a = sh_out(["dpkg", "--print-architecture"])
+    if a == "" { return "amd64" }
+    a
+}
+
+host_codename() = {
+    c = sh_out(["bash", "-lc", ". /etc/os-release 2>/dev/null; printf '%s' \"$VERSION_CODENAME\""])
+    trim(c)
+}
+
+pkg_supported(meta) = {
+    if INCLUDE_UNSUPPORTED { return true }
+    archs = trim(get(meta, "archs", ""))
+    codes = trim(get(meta, "codenames", ""))
+    ok_arch = true
+    ok_code = true
+    if archs != "" {
+        ok_arch = contains(" {archs} ", " {host_arch()} ")
+    }
+    if codes != "" {
+        hc = host_codename()
+        if hc != "" { ok_code = contains(" {codes} ", " {hc} ") }
+    }
+    ok_arch and ok_code
+}
+
+# --- GitHub / install logic (Zyq reimplementation) ---------------------------
+github_token_header() = {
+    t = env("DEBGET_TOKEN") ?? ""
+    if t == "" { return [] }
+    ["-H", "Authorization: token {t}"]
+}
+
+github_latest_release(repo) = {
+    url = "https://api.github.com/repos/{repo}/releases/latest"
+    base = ["curl", "-fsSL", "-H", "Accept: application/vnd.github+json"]
+    argv = concat(concat(base, github_token_header()), [url])
+    r = sh(argv)
+    if get(r, "code", 1) != 0 { return none }
+    from_json(get(r, "out", "")) ?? none
+}
+
+arch_candidates() = {
+    arch = sh_out(["dpkg", "--print-architecture"])
+    if arch == "arm64" { return ["arm64", "aarch64"] }
+    if arch == "amd64" { return ["amd64", "x86_64", "x64"] }
+    if arch == "armhf" { return ["armhf", "armv7", "arm"] }
+    [arch]
+}
+
+pick_deb_asset(release) = {
+    assets = get(release, "assets", [])
+    cands = arch_candidates()
+    chosen = none
+    a: assets {
+        name = lower_s(get(a, "name", ""))
+        url = get(a, "browser_download_url", "")
+        if has_suffix(name, ".deb") and url != "" and chosen == none {
+            match = false
+            c: cands { if (not match) and contains(name, lower_s(c)) { match = true } }
+            if match { chosen = a }
+        }
+    }
+    if chosen == none {
+        a2: assets {
+            name = lower_s(get(a2, "name", ""))
+            url = get(a2, "browser_download_url", "")
+            if chosen == none and has_suffix(name, ".deb") and url != "" { chosen = a2 }
+        }
+    }
+    chosen
+}
+
+has_suffix(s, suf) = ends_with(s, suf)
+
+download_to(url, dest) = {
+    mkdir_p(CACHE_DIR)
+    r = sh(["curl", "-fL", "-o", dest, url])
+    get(r, "code", 1) == 0
+}
+
+install_deb_path(path) = {
+    r = sh(concat(elevate(), ["dpkg", "-i", path]))
+    if get(r, "code", 1) == 0 { return 0 }
+    _fix = sh(concat(elevate(), ["apt-get", "-f", "install", "-y"]))
+    r2 = sh(concat(elevate(), ["dpkg", "-i", path]))
+    if get(r2, "code", 1) == 0 { return 0 }
+    1
+}
+
+install_github_app(app, meta) = {
+    repo = get(meta, "github", "")
+    if repo == "" { return 3 }
+    rel = github_latest_release(repo)
+    if rel == none { err("Failed to fetch GitHub release for {repo}"); return 1 }
+    asset = pick_deb_asset(rel)
+    if asset == none { err("No .deb asset found for {repo}"); return 1 }
+    url = get(asset, "browser_download_url", "")
+    name = get(asset, "name", "{app}.deb")
+    dest = "{CACHE_DIR}/{name}"
+    info("Downloading {name}...")
+    if not download_to(url, dest) { err("Download failed: {url}"); return 1 }
+    info("Installing {name}...")
+    install_deb_path(dest)
+}
+
+install_direct_app(app, meta) = {
+    url = get(meta, "url", "")
+    if url == "" { return 3 }
+    dest = "{CACHE_DIR}/{app}.deb"
+    info("Downloading {url}...")
+    if not download_to(url, dest) { err("Download failed: {url}"); return 1 }
+    install_deb_path(dest)
+}
+
+install_apt_app(app) = {
+    r = sh(concat(elevate(), ["apt-get", "install", "-y", app]))
+    if get(r, "code", 1) == 0 { return 0 }
+    1
+}
+
+remove_apt_app(app, purge) = {
+    action = if purge { "purge" } else { "remove" }
+    r = sh(concat(elevate(), ["apt-get", action, "-y", app]))
+    if get(r, "code", 1) == 0 { return 0 }
+    1
+}
+
+is_installed_dpkg(pkg) = {
+    r = sh(["dpkg-query", "-W", "-f=$\{Status}", pkg])
+    if get(r, "code", 1) != 0 { return false }
+    out = get(r, "out", "")
+    contains(out, "install ok installed")
+}
+
+installed_version(pkg) = {
+    r = sh(["dpkg-query", "-W", "-f=$\{Version}", pkg])
+    if get(r, "code", 1) == 0 { return trim(get(r, "out", "")) }
+    ""
+}
+
+# --- command implementations -------------------------------------------------
+cmd_version() = { say("deb-get {VERSION}") }
+
+cmd_help() = {
+    say("{C_BOLD}deb-get {VERSION}{C_NC} (Zyq port)")
+    say("")
+    say("Usage:")
+    say("  deb-get update [--repos-only]")
+    say("  deb-get upgrade [--dg-only]")
+    say("  deb-get install <pkg...>")
+    say("  deb-get reinstall <pkg...>")
+    say("  deb-get remove [--remove-repo] <pkg...>")
+    say("  deb-get purge [--remove-repo] <pkg...>")
+    say("  deb-get show <pkg...>")
+    say("  deb-get search [--include-unsupported] <regex>")
+    say("  deb-get list [--raw|--installed|--not-installed]")
+    say("  deb-get prettylist [<repo>]")
+    say("  deb-get csvlist [<repo>]")
+    say("  deb-get cache")
+    say("  deb-get clean")
+    say("  deb-get fix-installed [--old-apps]")
+    say("  deb-get help")
+    say("  deb-get version")
+}
+
+installed_apps() = {
+    # list installed packages (names) from dpkg
+    r = sh(["dpkg-query", "-W", "-f=$\{Package}\n"])
+    if get(r, "code", 1) != 0 { return [] }
+    split(get(r, "out", ""), "\n")|?(trim(_) != "")
+}
+
+is_pkg_installed(app) = is_installed_dpkg(app)
+
+cmd_update() = {
+    ok = update_repo()
+    if not ok { return 1 }
+    if REPOS_ONLY {
+        info("Repos updated (--repos-only).")
+        return 0
+    }
+    info("Updating apt indexes...")
+    r = sh(concat(elevate(), ["apt-get", "update"]))
+    if get(r, "code", 1) != 0 { warn("apt-get update reported errors") }
+    ok("Update complete")
+    0
+}
+
+cmd_list() = {
+    ensure_dirs()
+    init_repo()
+    pkgs = list_packages()
+    if RAW_LIST {
+        p: pkgs {
+            m = pkg_meta(p)
+            if pkg_supported(m) { say(p) }
+        }
+        return 0
+    }
+    if INSTALLED_LIST {
+        p: pkgs { if is_pkg_installed(p) { m = pkg_meta(p); if pkg_supported(m) { say(p) } } }
+        return 0
+    }
+    if NOT_INSTALLED_LIST {
+        p: pkgs { if not is_pkg_installed(p) { m = pkg_meta(p); if pkg_supported(m) { say(p) } } }
+        return 0
+    }
+    # default: show name and installed marker
+    p: pkgs {
+        m = pkg_meta(p)
+        if pkg_supported(m) {
+            if is_pkg_installed(p) { say("{p}	[installed]") } else { say(p) }
+        }
+    }
+    0
+}
+
+cmd_prettylist() = {
+    ensure_dirs()
+    init_repo()
+    pkgs = list_packages()
+    say("| Source   | Package Name   | Description   |")
+    say("| :------: | :------------- | :------------ |")
+    p: pkgs {
+        m = pkg_meta(p)
+        name = get(m, "app", p)
+        pretty = get(m, "pretty_name", name)
+        if pretty == "" { pretty = name }
+        summary = get(m, "summary", "")
+        website = get(m, "website", "")
+        gh = get(m, "github", "")
+        gl = get(m, "gitlab", "")
+        src = "[<img src=\".github/direct.png\" align=\"top\" width=\"20\" />]({website})"
+        if gh != "" { src = "[<img src=\".github/github.png\" align=\"top\" width=\"20\" />](https://github.com/{gh})" }
+        if gl != "" { src = "[<img src=\".github/gitlab.png\" align=\"top\" width=\"20\" />](https://gitlab.com/{gl})" }
+        if website == "" and gh == "" and gl == "" { src = "[<img src=\".github/direct.png\" align=\"top\" width=\"20\" />]()" }
+        say("| {src} | `{name}` | <i>{summary}</i> |")
+    }
+    0
+}
+
+cmd_csvlist() = {
+    ensure_dirs()
+    init_repo()
+    pkgs = list_packages()
+    say("Package,Pretty Name,Summary,Website,Method")
+    p: pkgs {
+        m = pkg_meta(p)
+        appv = get(m, "app", p)
+        pretty = get(m, "pretty_name", "")
+        summary = get(m, "summary", "")
+        website = get(m, "website", "")
+        methodv = get(m, "method", "")
+        say("{appv},{pretty},{summary},{website},{methodv}")
+    }
+    0
+}
+
+cmd_search(query) = {
+    ensure_dirs()
+    init_repo()
+    if trim(query) == "" { say("{C_YELLOW}Usage: deb-get search <regex>{C_NC}"); return 1 }
+    pkgs = list_packages()
+    q = lower_s(query)
+    found = 0
+    p: pkgs {
+        m = pkg_meta(p)
+        if pkg_supported(m) {
+            pretty = get(m, "pretty_name", "")
+            summary = get(m, "summary", "")
+            hay = lower_s("{p} {pretty} {summary}")
+            if contains(hay, q) {
+                found = found + 1
+                inst = if is_pkg_installed(p) { " [installed]" } else { "" }
+                say("{p}\t{pretty}\t{inst}")
+            }
+        }
+    }
+    if found == 0 { say("{C_GRAY}No matches.{C_NC}") }
+    0
+}
+
+github_release_tag(repo) = {
+    rel = github_latest_release(repo)
+    if rel == none { return "" }
+    tag = get(rel, "tag_name", "")
+    if starts_with(tag, "v") { drop(1, tag) } else { tag }
+}
+
+cmd_show(pkgs) = {
+    ensure_dirs()
+    init_repo()
+    if len(pkgs) == 0 { say("{C_YELLOW}Usage: deb-get show <pkg...>{C_NC}"); return 1 }
+    p: pkgs {
+        f = package_file(p)
+        if f == "" { say("{C_RED}Unknown package:{C_NC} {p}") }
+        else {
+            m = pkg_meta(p)
+            pretty = get(m, "pretty_name", "")
+            summary = get(m, "summary", "")
+            website = get(m, "website", "")
+            methodv = get(m, "method", "")
+            gh = get(m, "github", "")
+            gl = get(m, "gitlab", "")
+            archs = get(m, "archs", "")
+            codes = get(m, "codenames", "")
+            say("{C_BOLD}{p}{C_NC}")
+            say("  Pretty name:   {pretty}")
+            say("  Summary:       {summary}")
+            say("  Website:       {website}")
+            say("  Method:        {methodv}")
+            say("  GitHub:        {gh}")
+            say("  GitLab:        {gl}")
+            say("  Architectures: {archs}")
+            say("  Codenames:     {codes}")
+            say("  Supported:     {pkg_supported(m)}")
+            say("  Installed:     {is_pkg_installed(p)}")
+            iv = installed_version(p)
+            if iv != "" { say("  Installed ver: {iv}") }
+            if gh != "" {
+                lt = github_release_tag(gh)
+                if lt != "" { say("  Latest tag:    {lt}") }
+            }
+            say("  Definition:    {f}")
+            say("")
+        }
+    }
+    0
+}
+
+cmd_cache() = {
+    ensure_dirs()
+    r = sh(["ls", "-lh", CACHE_DIR])
+    out = get(r, "out", "")
+    if trim(out) == "" { say("{C_GRAY}Cache is empty.{C_NC}") } else { say(out) }
+    0
+}
+
+cmd_clean() = {
+    ensure_dirs()
+    info("Cleaning {CACHE_DIR}...")
+    r = sh(concat(elevate(), ["bash", "-lc", "rm -rf '{CACHE_DIR}'/*"]))
+    if get(r, "code", 1) != 0 { err("Failed to clean cache"); return 1 }
+    ok("Cache cleaned")
+    0
+}
+
+SHIM_PATH = "/root/deb-get-zyq/install-shim.sh"
+
+run_pkg_bash(app, action) = {
+    f = package_file(app)
+    if f == "" { err("Unknown package: {app}"); return 1 }
+
+    # Zyq-native path for common cases
+    m = pkg_meta(app)
+    method = get(m, "method", "")
+
+    if action == "remove" or action == "purge" {
+        return remove_apt_app(app, action == "purge")
+    }
+
+    if action == "install" or action == "reinstall" {
+        if method == "github" {
+            code = install_github_app(app, m)
+            if code == 0 { return 0 }
+            warn("Native GitHub install failed for {app}, falling back to shim...")
+        }
+        if method == "direct" or method == "website" {
+            code = install_direct_app(app, m)
+            if code == 0 { return 0 }
+            warn("Native direct install failed for {app}, falling back to shim...")
+        }
+        if method == "apt" {
+            # try apt directly; if repo setup needed, fall back to shim
+            if get(m, "ppa", "") == "" and get(m, "archs", "") == "" {
+                code = install_apt_app(app)
+                if code == 0 { return 0 }
+            }
+        }
+        if method == "ppa" {
+            ppa = get(m, "ppa", "")
+            if ppa != "" {
+                _a = sh(concat(elevate(), ["add-apt-repository", "-y", "-n", ppa]))
+                _u = sh(concat(elevate(), ["apt-get", "update"]))
+                code = install_apt_app(app)
+                if code == 0 { return 0 }
+            }
+        }
+    }
+
+    # Fallback to shim for complex/custom defs
+    token = env("DEBGET_TOKEN") ?? ""
+    rr = if REMOVE_REPO { "1" } else { "0" }
+    r = sh(["bash", "-lc", "DEBGET_TOKEN=\"$1\" REMOVE_REPO=\"$2\" bash \"$3\" \"$4\" \"$5\" \"$6\" \"$7\"", "_", token, rr, SHIM_PATH, app, action, f, CACHE_DIR])
+    code = get(r, "code", 1)
+    outtxt = get(r, "out", "")
+    errt = get(r, "err", "")
+    if trim(outtxt) != "" { say(outtxt) }
+    if trim(errt) != "" { err(trim(errt)) }
+    code
+}
+
+cmd_install(apps, action) = {
+    ensure_dirs()
+    init_repo()
+    if len(apps) == 0 { say("{C_YELLOW}Usage: deb-get {action} <pkg...>{C_NC}"); return 1 }
+    rc = 0
+    a: apps {
+        info("{action}: {a}")
+        code = run_pkg_bash(a, action)
+        if code != 0 { rc = 1 }
+    }
+    rc
+}
+
+github_release_tag(repo) = {
+    rel = github_latest_release(repo)
+    if rel == none { return "" }
+    tag = get(rel, "tag_name", "")
+    if starts_with(tag, "v") { drop(1, tag) } else { tag }
+}
+
+cmd_upgrade() = {
+    ensure_dirs()
+    init_repo()
+    if not DG_ONLY {
+        info("Updating apt indexes...")
+        _ignored = sh(concat(elevate(), ["apt-get", "update"]))
+        info("Upgrading apt packages...")
+        r = sh(concat(elevate(), ["apt-get", "upgrade", "-y"]))
+        if get(r, "code", 1) != 0 { warn("apt-get upgrade reported errors") }
+    }
+    # upgrade deb-get managed packages that are installed (best effort)
+    pkgs = list_packages()
+    upgraded = 0
+    checked = 0
+    p: pkgs {
+        if is_pkg_installed(p) {
+            m = pkg_meta(p)
+            method = get(m, "method", "")
+            if method == "github" {
+                repo = get(m, "github", "")
+                if repo != "" {
+                    checked = checked + 1
+                    latest = github_release_tag(repo)
+                    cur = installed_version(p)
+                    if latest != "" and cur != "" and not contains(cur, latest) and not contains(latest, cur) {
+                        info("Updating {p}: {cur} -> {latest}")
+                        code = run_pkg_bash_with_fallback(p, "install")
+                        if code == 0 { upgraded = upgraded + 1 }
+                    }
+                }
+            } else { if method == "direct" or method == "website" {
+                checked = checked + 1
+                info("Rechecking {p} ({method})...")
+                code = run_pkg_bash_with_fallback(p, "install")
+                if code == 0 { upgraded = upgraded + 1 }
+            } }
+        }
+    }
+    ok("Upgrade finished. Checked: {str(checked)}, updated/reinstalled: {str(upgraded)}")
+    0
+}
+
+cmd_fix_installed() = {
+    ensure_dirs()
+    init_repo()
+    fixed = 0
+    if OLD_APPS {
+        info("Checking installed packages for deb-get tracking...")
+        pkgs = list_packages()
+        p: pkgs {
+            if is_pkg_installed(p) and not is_tracked(p) {
+                track_install(p)
+                say("  tracked: {p}")
+                fixed = fixed + 1
+            }
+        }
+        ok("fix-installed --old-apps: tracked {str(fixed)} installed packages.")
+        return 0
+    }
+    # basic check: remove tracked entries that are no longer installed
+    rows = read_installed_tracked()
+    kept = 0
+    p: rows {
+        name = trim(p)
+        if name != "" and is_pkg_installed(name) { kept = kept + 1 }
+    }
+    ok("fix-installed completed. Tracked installed packages present: {str(kept)}")
+    0
+}
+
+run_pkg_bash_with_fallback(app, action) = {
+    code = run_pkg_bash(app, action)
+    if code == 3 {
+        if is_file("/usr/bin/deb-get") {
+            warn("Falling back to system deb-get for {app} ({action})...")
+            r = sh(concat(["/usr/bin/deb-get"], concat([action], [app])))
+            return get(r, "code", 1)
+        }
+    }
+    code
+}
+
+cmd_install_dispatch(apps, action) = {
+    ensure_dirs()
+    init_repo()
+    if len(apps) == 0 { say("{C_YELLOW}Usage: deb-get {action} <pkg...>{C_NC}"); return 1 }
+    rc = 0
+    a: apps {
+        m = pkg_meta(a)
+        if get(m, "missing", false) {
+            err("Unknown package: {a}")
+            rc = 1
+        } else {
+            if (action == "install" or action == "reinstall") and not pkg_supported(m) {
+                err("Package {a} is not supported on this arch/codename (use --include-unsupported to force).")
+                rc = 1
+            } else {
+                info("{action}: {a}")
+                code = run_pkg_bash_with_fallback(a, action)
+                if code == 0 {
+                    if action == "install" or action == "reinstall" { track_install(a) }
+                    if action == "remove" or action == "purge" { untrack_app(a) }
+                } else {
+                    rc = 1
+                }
+            }
+        }
+    }
+    rc
+}
+
+# --- main --------------------------------------------------------------------
+run_command() = {
+    cmd = COMMAND
+    if cmd == "" or cmd == "help" or cmd == "--help" or cmd == "-h" { cmd_help(); return 0 }
+    if cmd == "version" or cmd == "--version" or cmd == "-v" { cmd_version(); return 0 }
+    if cmd == "update" { return cmd_update() }
+    if cmd == "list" { return cmd_list() }
+    if cmd == "prettylist" { return cmd_prettylist() }
+    if cmd == "csvlist" { return cmd_csvlist() }
+    if cmd == "search" { return cmd_search(join(CMD_ARGS, " ")) }
+    if cmd == "show" or cmd == "info" { return cmd_show(CMD_ARGS) }
+    if cmd == "install" { return cmd_install_dispatch(CMD_ARGS, "install") }
+    if cmd == "reinstall" { return cmd_install_dispatch(CMD_ARGS, "reinstall") }
+    if cmd == "remove" { return cmd_install_dispatch(CMD_ARGS, "remove") }
+    if cmd == "purge" { return cmd_install_dispatch(CMD_ARGS, "purge") }
+    if cmd == "upgrade" { return cmd_upgrade() }
+    if cmd == "cache" { return cmd_cache() }
+    if cmd == "clean" { return cmd_clean() }
+    if cmd == "fix-installed" { return cmd_fix_installed() }
+    err("Unknown command: {cmd}")
+    cmd_help()
+    2
+}
+
+rc = run_command()
+exit(rc)
